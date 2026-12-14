@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -291,6 +292,25 @@ def test_data_init_warmup_preserves_checkpoint_restored_rng_state():
         training_setup.setup(state, Mock(), callback_manager=callback_manager)
 
     assert torch.equal(torch.get_rng_state(), restored_rng_state)
+
+
+class TestEnableNvfp4ParamGather:
+    """Bridge setup hands the model and optimizer to Megatron-Core's NVFP4 param all-gather."""
+
+    def test_calls_megatron_core_with_model_and_optimizer(self, monkeypatch):
+        enable = Mock(return_value=True)
+        module = SimpleNamespace(enable_nvfp4_param_gather=enable)
+        monkeypatch.setitem(sys.modules, "megatron.core.distributed.nvfp4_param_gather", module)
+        model, optimizer = [MagicMock()], MagicMock()
+        with patch.object(training_setup, "print_rank_0") as log:
+            training_setup._enable_nvfp4_param_gather(model, optimizer)
+        enable.assert_called_once_with(model, optimizer)
+        log.assert_called_once()
+
+    def test_megatron_core_without_the_feature_is_a_no_op(self, monkeypatch):
+        # A None entry in sys.modules makes the import raise ImportError
+        monkeypatch.setitem(sys.modules, "megatron.core.distributed.nvfp4_param_gather", None)
+        training_setup._enable_nvfp4_param_gather([MagicMock()], MagicMock())
 
 
 class TestShouldLoadCheckpoint:
