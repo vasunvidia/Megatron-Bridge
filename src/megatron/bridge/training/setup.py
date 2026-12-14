@@ -234,6 +234,19 @@ def _preserve_rng_state() -> Iterator[None]:
             )
 
 
+def _enable_nvfp4_param_gather(model: list[MegatronModule], optimizer: MegatronOptimizer) -> None:
+    """Switch eligible DDP buckets to Megatron-Core's NVFP4 parameter all-gather.
+
+    A no-op unless MCORE_NVFP4_PARAM_GATHER=1, and with a Megatron-Core that lacks the feature.
+    """
+    try:
+        from megatron.core.distributed.nvfp4_param_gather import enable_nvfp4_param_gather
+    except ImportError:
+        return
+    if enable_nvfp4_param_gather(model, optimizer):
+        print_rank_0("NVFP4 parameter all-gather is on (MCORE_NVFP4_PARAM_GATHER=1)")
+
+
 def setup(
     state: GlobalState,
     train_valid_test_datasets_provider: Callable[..., tuple[Optional[Any], Optional[Any], Optional[Any]]],
@@ -485,6 +498,9 @@ def setup(
 
     # Fix the DSA indexer-loss tracker's capacity before any forward (callback warmups included) or graph capture.
     initialize_dsa_indexer_metric_tracker(cfg.model, model, pg_collection)
+
+    # Must precede the first forward, callback warmups included.
+    _enable_nvfp4_param_gather(model, optimizer)
 
     # Fire on_data_init_start before any dataset files are opened.
     # This is the correct place for JIT warmup with mock data and MLPerf
