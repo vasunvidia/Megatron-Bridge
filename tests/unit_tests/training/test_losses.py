@@ -238,6 +238,31 @@ class TestMaskedNextTokenLoss:
         assert reporting["lm loss"][0] == loss
         assert reporting["lm loss"][1] == num_tokens
 
+    def test_reduced_loss_from_model(self):
+        """A model-reduced (loss, loss_sum, num_tokens) gives the two-element form."""
+        loss = torch.tensor(2.5, requires_grad=True)
+        loss_sum = torch.tensor(25.0)
+        num_tokens = torch.tensor(10.0)
+        loss_mask = torch.ones(2, 8)
+
+        with (
+            patch("megatron.bridge.training.losses.get_rerun_state_machine") as mock_rsm,
+            patch("megatron.bridge.training.losses.parallel_state") as mock_ps,
+        ):
+            mock_rsm.return_value = MagicMock()
+            mock_ps.get_context_parallel_world_size.return_value = 1
+            out = masked_next_token_loss(loss_mask, (loss, loss_sum, num_tokens))
+            assert len(out) == 2
+            assert out[0] is loss
+            assert torch.equal(out[1]["lm loss"], torch.tensor([25.0, 10.0]))
+            validated = mock_rsm.return_value.validate_result.call_args_list[0].kwargs["result"]
+            assert validated is loss_sum
+
+            # The schedule multiplies the two-element form by the context-parallel size
+            mock_ps.get_context_parallel_world_size.return_value = 4
+            out = masked_next_token_loss(loss_mask, (loss, loss_sum, num_tokens))
+            assert torch.equal(out[0] * 4, loss)
+
     def test_loss_mask_override_with_tuple(self):
         """Test that loss_mask is correctly overridden when output_tensor is a tuple."""
         # Create different masks
