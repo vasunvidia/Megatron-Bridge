@@ -16,6 +16,7 @@ from functools import partial
 from typing import Tuple
 
 import torch
+from megatron.core import parallel_state
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 
 
@@ -71,6 +72,41 @@ def create_masked_next_token_loss_function(
     )
 
 
+def _is_reduced_lm_loss(output_tensor) -> bool:
+    """Whether the model already reduced its loss: Megatron-Core's fused output layer and
+    cross-entropy (MCORE_FUSED_LM_HEAD_CE=1) returns the scalars (loss, loss_sum, num_tokens)."""
+    return (
+        isinstance(output_tensor, tuple)
+        and len(output_tensor) == 3
+        and all(isinstance(t, torch.Tensor) and t.dim() == 0 for t in output_tensor)
+    )
+
+
+def _reduced_lm_loss(
+    output_tensor: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    check_for_nan_in_loss: bool,
+    check_for_spiky_loss: bool,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Loss-function output for a model that returns its mean loss over the micro-batch.
+
+    The mean loss already carries the 1 / num_tokens normalization (its token gradient was
+    computed with it), so this returns the two-element form, which Megatron-Core's schedule
+    scales by context-parallel size / number of micro-batches instead of dividing by the
+    number of tokens. Dividing by the context-parallel size here makes the result equal to
+    that of the per-token-loss path, bitwise when both sizes are powers of two.
+    """
+    loss, loss_sum, num_tokens = output_tensor
+    validate_local_loss(
+        loss_sum, check_for_nan_in_loss=check_for_nan_in_loss, check_for_spiky_loss=check_for_spiky_loss
+    )
+    reporting_loss = torch.stack([loss_sum.detach(), num_tokens.detach()])
+    cp_size = parallel_state.get_context_parallel_world_size()
+    if cp_size > 1:
+        loss = loss / cp_size
+    return (loss, {"lm loss": reporting_loss})
+
+
 def masked_next_token_loss(
     loss_mask: torch.Tensor,
     output_tensor: torch.Tensor | Tuple[torch.Tensor],
@@ -92,6 +128,10 @@ def masked_next_token_loss(
         - A dict containing reporting metrics on the loss and number of tokens across
           the data parallel ranks
     """
+    if _is_reduced_lm_loss(output_tensor):
+        return _reduced_lm_loss(
+            output_tensor, check_for_nan_in_loss=check_for_nan_in_loss, check_for_spiky_loss=check_for_spiky_loss
+        )
     if isinstance(output_tensor, tuple):
         losses = output_tensor[0].view(-1).float()
         loss_mask = output_tensor[1].view(-1).float()
